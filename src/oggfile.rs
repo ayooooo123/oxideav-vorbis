@@ -52,7 +52,7 @@ use crate::blocksize::{BlocksizeError, plan_block_sequence_perceptual};
 use crate::codebook::{VorbisCodebook, VqLookup};
 use crate::encoder::{
     AudioChannelFloor, Floor1Packet, ResidueVectorPlan, WriteAudioPacketError, WriteError,
-    write_audio_packet, write_comment_header, write_identification_header, write_setup_header,
+    write_comment_header, write_identification_header, write_setup_header,
 };
 use crate::floor1::Floor1Decoder;
 use crate::floor1_encode::{Floor1EncodeError, plan_floor1_y};
@@ -66,13 +66,10 @@ use crate::packet_kind::{ClassifyError, PacketKind, classify_packet};
 use crate::psy::{
     Complex, MaskingAnalysis, PsyConfig, PsyError, TemporalMasking, TemporalMaskingConfig,
     complex_spectrum, compute_masking_with_predictability, plan_psy_floor_envelope,
-    residue_bin_weights, residue_partition_weights, unpredictability,
+    residue_bin_weights, unpredictability,
 };
 use crate::quality::{EncoderTuning, QualityError};
-use crate::residue_encode::{
-    ResidueEncodeError, plan_partition_cascade_scored_weighted,
-    plan_vector_classifications_rd_bin_weighted,
-};
+use crate::residue_encode::{ResidueEncodeError, plan_partition_cascade_scored_weighted};
 use crate::setup::{
     Floor1Class, FloorHeader, FloorKind, MappingCouplingStep, MappingHeader, MappingSubmap,
     ModeHeader, ResidueHeader, VorbisSetupHeader, parse_setup_header,
@@ -115,15 +112,88 @@ fn partition_size_for(half_n: u32, low_rate: bool) -> u32 {
     }
 }
 
-/// The audibility-weight ceiling's compression exponent in the
-/// low-bitrate mode (see `psy::residue_bin_weights_soft`): past the
-/// 40 dB ceiling a ratio still counts with its square root. Chosen by
-/// measurement over {0, 0.5, 1}: `1` (no ceiling) and `0` (the hard
-/// cap) land on the same rate–SNR curve on tonal material, `0.5` sits
-/// 1–2 dB above both at 20–40 kbps.
-const LOW_RATE_WEIGHT_GAMMA: f64 = 0.5;
+/// The price of one unit of **time-domain squared error** (full scale
+/// = 1.0) in the residue Lagrangian `Σ w·error² + λ·bits`: the scale
+/// that places the [`EncoderTuning`] `lambda` law's operating range on
+/// the rates the quality knob is documented for.
+const SQUARED_ERROR_PRICE: f64 = 1.0e7 / 512.0;
 
-/// Per-partition means of a per-bin weight row.
+/// Per-bin planning weights of one residue vector: the squared error
+/// its residue-domain quantisation error leaves **in the decoded
+/// signal**. A residue error `e` at bin `k` surfaces as the spectral
+/// error `e · floor[k]` (the decoder multiplies the residue by the
+/// floor, §4.3.6), and under the encoder's `4/n` forward scale a
+/// spectral error vector of squared norm `Σ` costs `(n/4) · Σ` of
+/// squared error in the overlap-added output, so
+///
+/// ```text
+/// w[k] = SQUARED_ERROR_PRICE · (n/4) · floor[k]²
+/// ```
+///
+/// makes the residue Lagrangian a plain rate–distortion trade on the
+/// decoded waveform, commensurable across block sizes. The masking
+/// model acts through the floor (it shapes the quantiser steps and so
+/// the noise), not through these weights: measured against
+/// `(floor / threshold)²` audibility weights at equal rate, the
+/// squared-error weights gained 4–10 dB of whole-stream SNR on struck
+/// and plucked notes, clicks, a sustained chord and a mix **and**
+/// 2–5 dB on an independent Bark-band noise-to-mask measure (the
+/// audibility weights saturate on tonal material — the model asks for
+/// noise 40 dB under every partial — and the chooser then codes a
+/// few partitions far too finely and drops the rest).
+fn squared_error_weights(
+    floor: &[f32],
+    n: usize,
+    masking: &MaskingAnalysis,
+    relief: &NoiseRelief,
+) -> Vec<f64> {
+    let scale = SQUARED_ERROR_PRICE * n as f64 / 4.0;
+    // The squared spectral error the Lagrangian settles at where it
+    // prices plain squared error (see [`NoiseRelief`]).
+    let settled = relief.lambda / (2.0 * std::f64::consts::LN_2 * scale);
+    floor
+        .iter()
+        .enumerate()
+        .map(|(k, &fl)| {
+            let w = scale * f64::from(fl) * f64::from(fl);
+            let threshold = f64::from(masking.threshold[k]);
+            let ratio = settled / (threshold * threshold);
+            if relief.strength > 0.0 && ratio < 1.0 {
+                let noise_like = 1.0 - f64::from(masking.band_tonality[masking.bin_band[k]]);
+                w * ratio.powf(relief.strength * noise_like)
+            } else {
+                w
+            }
+        })
+        .collect()
+}
+
+/// The **masked-noise relief** on the squared-error weights: a
+/// rate-distortion optimum under plain squared error settles every
+/// coded bin at one error level, `lambda / (2·ln 2)` in weighted
+/// units (the high-resolution slope of `D(R)`: 6.02 dB per bit).
+/// Where the masking threshold of a **noise-like** band sits above
+/// that level there is nothing to gain from coding under the
+/// threshold — noise masks noise — so the weight there is scaled by
+/// `(settled error / threshold²)^(strength · (1 − tonality))`, which
+/// moves the optimum's error level up to the threshold in a fully
+/// noise-like band and leaves a tonal band on plain squared error
+/// (the masking model's tonal offsets ask for noise 30–40 dB under
+/// every partial; pricing those as free was what starved the weaker
+/// partials). Without the relief the squared-error objective holds
+/// loud broadband noise to the same absolute error level as
+/// everything else — measured: 149 kbps for a band-limited 2.7 dB on
+/// mono white noise at `q = 0.1` and 376 kbps at the low-rate knee,
+/// against 82 kbps and 259 kbps relieved.
+struct NoiseRelief {
+    /// The residue Lagrangian's bits → weighted-error exchange rate.
+    lambda: f64,
+    /// The exponent's scale in `[0, 1]`; `0` is plain squared error
+    /// (waveform fidelity).
+    strength: f64,
+}
+
+/// Per-partition means of per-bin weights.
 fn partition_means(bw: &[f64], ps: usize) -> Vec<f64> {
     bw.chunks(ps)
         .map(|chunk| chunk.iter().sum::<f64>() / chunk.len() as f64)
@@ -377,8 +447,13 @@ pub struct StreamEncoderConfig {
     /// Lagrangian `lambda` is bisected over its `q ∈ [0, 1]` law (each
     /// probe is a full encode, every other lever following the same
     /// `q`), and the returned stream is the highest-fidelity probe
-    /// measured within budget. When even `q = 0` overshoots, the
-    /// `q = 0` stream is returned (the cheapest the encoder offers).
+    /// measured within budget. Where the knob's structural steps
+    /// leave that probe more than 3 % under the budget, its `lambda`
+    /// alone is bisected further to fill it; when even `q = 0`
+    /// overshoots, the `q = 0` structure is starved the same way (up
+    /// to two decades of `lambda`) and the stream nearest the budget
+    /// from below is returned — or the cheapest one measured when the
+    /// budget is out of reach altogether.
     /// The identification header's `bitrate_nominal` carries the
     /// target. Whole-stream targeting is deliberate: the encoder is a
     /// whole-stream design, so the "reservoir" is the file itself —
@@ -1110,6 +1185,9 @@ enum BandShape {
     /// The base coarse book as pass 0, the candidate book as pass 1
     /// (a refinement rung, [`REFINEMENT_RUNGS`]).
     AfterCoarse,
+    /// The base coarse and fine books as passes 0 and 1, the candidate
+    /// book as pass 2 (the deep cascade).
+    AfterFine,
 }
 
 struct ResidueLadder {
@@ -1180,12 +1258,27 @@ impl ResidueLadder {
         self.books.push(row);
     }
 
+    /// Append one further class whose passes 0 and 1 are the base
+    /// ladder's **coarse** and **fine** books (codebooks 2 and 3) and
+    /// whose pass 2 is `book`: the three-stage deep cascade.
+    fn push_deep_class(&mut self, book: VorbisCodebook) {
+        let index = (2 + self.value_books.len()) as u8;
+        self.value_books.push(book);
+        let mut row: [Option<u8>; 8] = Default::default();
+        row[0] = Some(2);
+        row[1] = Some(3);
+        row[2] = Some(index);
+        self.cascade.push(0b111);
+        self.books.push(row);
+    }
+
     /// Append a band-class candidate in its declared shape.
     fn push_band(&mut self, book: VorbisCodebook, shape: BandShape) {
         match shape {
             BandShape::Single => self.push_band_class(book),
             BandShape::PlusFine => self.push_cascaded_band_class(book),
             BandShape::AfterCoarse => self.push_refined_class(book),
+            BandShape::AfterFine => self.push_deep_class(book),
         }
     }
 
@@ -1462,7 +1555,7 @@ fn encode_pcm_to_packets_abr(
     let q_of = |u: f64| (1.0 - u).clamp(0.0, 1.0) as f32;
     // Every probe is kept so the returned stream is exactly the one
     // the solver measured — no re-encode, no drift.
-    let mut probes: Vec<(u64, EncodedVorbisStream)> = Vec::new();
+    let mut probes: Vec<(u64, f32, EncodedVorbisStream)> = Vec::new();
     let mut encode_at = |u: f64| -> Result<u64, OggFileError> {
         let mut probe = config.clone();
         probe.target_bitrate = None;
@@ -1473,7 +1566,7 @@ fn encode_pcm_to_packets_abr(
             .iter()
             .map(|(p, _)| p.len() as u64)
             .sum::<u64>();
-        probes.push((bits, stream));
+        probes.push((bits, probe.quality, stream));
         Ok(bits)
     };
     // `u = 0` (q = 1) is the expensive end, `u = 1` (q = 0) the cheap
@@ -1490,9 +1583,81 @@ fn encode_pcm_to_packets_abr(
         })?;
     let position = probes
         .iter()
-        .position(|(bits, _)| *bits == solution.bits)
+        .position(|(bits, _, _)| *bits == solution.bits)
         .expect("the solution's rate was measured on one of the probes");
-    let mut stream = probes.swap_remove(position).1;
+    let (solved_bits, solved_quality, mut stream) = probes.swap_remove(position);
+    drop(probes);
+    // ---- the budget fill ----
+    // The knob's structural levers (block geometry, coded band, post
+    // budget) step with the quality, so the rate curve over `q` has
+    // jumps — widest at the low-bitrate knee, where the block pair
+    // changes — and a budget inside a jump leaves the solved probe
+    // well under it (measured: a 128 kbps budget on struck notes
+    // landed 102 kbps). The fill keeps the solved probe's structure
+    // and bisects the residue `lambda` alone downward from the probe's
+    // own (at most two decades, six probes), returning the stream that
+    // uses the most of the budget. The top quarter of the knob, whose
+    // levers are measured multi-pass selections, is left as solved.
+    //
+    // A budget under the knob's cheapest end (`q = 0` overshoots) is
+    // approached the same way from the other side: the `q = 0`
+    // structure with `lambda` bisected **upward** (at most two
+    // decades), keeping the stream that uses the most of the budget —
+    // or, when even the dearest `lambda` probed overshoots, the
+    // cheapest stream measured.
+    let fill = if !solution.within_budget {
+        Some(1.0f64)
+    } else if (solved_bits as f64) < 0.97 * target_bits as f64 && solved_quality <= 0.75 {
+        Some(-1.0f64)
+    } else {
+        None
+    };
+    if let Some(direction) = fill {
+        let mut probe = config.clone();
+        probe.target_bitrate = None;
+        probe.quality = solved_quality;
+        let base = EncoderTuning::from_quality(solved_quality)?;
+        // (bits, within budget) of the stream currently held.
+        let mut held = (solved_bits, solution.within_budget);
+        // `near` is the `lambda` exponent offset on the solved probe's
+        // side of the budget, `far` the two-decade bound.
+        let (mut near, mut far) = (0.0f64, 2.0f64);
+        for _ in 0..6 {
+            let mid = 0.5 * (near + far);
+            let tuning = EncoderTuning {
+                lambda: base.lambda * 10f64.powf(direction * mid),
+                ..base.clone()
+            };
+            let candidate =
+                encode_pcm_to_packets_geometry(pcm, &probe, &tuning, probe.vq_dims > 1, &[])?;
+            let bits = 8 * candidate
+                .audio
+                .iter()
+                .map(|(p, _)| p.len() as u64)
+                .sum::<u64>();
+            let within = bits <= target_bits;
+            // Within budget beats over budget; within budget the
+            // larger spend wins, over budget the smaller.
+            let better = match (within, held.1) {
+                (true, true) => bits > held.0,
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => bits < held.0,
+            };
+            if better {
+                held = (bits, within);
+                stream = candidate;
+            }
+            // Filling upward (direction < 0) moves away from the solved
+            // probe while the budget holds; starving (direction > 0)
+            // moves away while it is still exceeded.
+            if within == (direction < 0.0) {
+                near = mid;
+            } else {
+                far = mid;
+            }
+        }
+    }
     // Stamp the target as the nominal bitrate (§4.2.2: purely
     // informational fields).
     let id = write_identification_header(&VorbisIdentificationHeader {
@@ -2266,6 +2431,19 @@ fn encode_pcm_to_packets_geometry(
     } else {
         Vec::new()
     };
+    // The masked-noise relief: half strength through the middle of the
+    // knob (the error level in a noise-like band settles at the
+    // geometric mean of the squared-error level and the masking
+    // threshold, so fidelity still rises with the knob there), rising
+    // to full strength at the bottom of the low-bitrate mode and
+    // fading to none over the top quarter of the knob.
+    let relief = NoiseRelief {
+        lambda: tuning.lambda,
+        strength: f64::from(
+            (0.5 + 0.5 * tuning.low_rate_depth)
+                * (1.0 - tuning.adaptive_margin_headroom_db / 6.0).clamp(0.0, 1.0),
+        ),
+    };
     let mut pair_cands: Vec<Vec<PairCandidate>> = Vec::with_capacity(frames);
     for f in 0..frames {
         let e = entry_of(f);
@@ -2290,34 +2468,16 @@ fn encode_pcm_to_packets_geometry(
                 .zip(&rendered)
                 .map(|(&xv, &fv)| xv / fv)
                 .collect();
-            // NMR weights cover the §8.6.1 coded band only: bins past
-            // `residue_end` are never coded (the decoder zeroes them),
-            // so the planner sees exactly one weight per coded
-            // partition.
-            let (w, bw) = if low_rate {
-                let bw = crate::psy::residue_bin_weights_soft(
-                    &rendered,
-                    &maskings[f][c],
-                    end,
-                    LOW_RATE_WEIGHT_GAMMA,
-                );
-                (partition_means(&bw, frame_ps(f)), bw)
-            } else {
-                (
-                    residue_partition_weights(
-                        &rendered,
-                        &maskings[f][c],
-                        0,
-                        end,
-                        partition_size_for(half as u32, low_rate),
-                    )?,
-                    residue_bin_weights(&rendered, &maskings[f][c], 0, end)?,
-                )
-            };
+            // The planning weights cover the §8.6.1 coded band only:
+            // bins past `residue_end` are never coded (the decoder
+            // zeroes them), so the planner sees exactly one weight per
+            // coded bin and their means per coded partition.
+            let bw = squared_error_weights(&rendered[..end], sizes[f], &maskings[f][c], &relief);
+            let w = partition_means(&bw, frame_ps(f));
             ew_row.push(if low_rate {
                 crate::psy::residue_bin_weights_soft(&rendered, &maskings[f][c], end, 1.0)
             } else {
-                bw.clone()
+                residue_bin_weights(&rendered, &maskings[f][c], 0, end)?
             });
             y_row.push(floor1_y);
             t_row.push(target);
@@ -2341,27 +2501,6 @@ fn encode_pcm_to_packets_geometry(
                     .collect()
             };
             let (t_mag, t_ang) = (target_s(mag), target_s(ang));
-            let (bw_mag, bw_ang) = if low_rate {
-                (
-                    crate::psy::residue_bin_weights_soft(
-                        &rendered_s,
-                        &maskings[f][mag],
-                        end,
-                        LOW_RATE_WEIGHT_GAMMA,
-                    ),
-                    crate::psy::residue_bin_weights_soft(
-                        &rendered_s,
-                        &maskings[f][ang],
-                        end,
-                        LOW_RATE_WEIGHT_GAMMA,
-                    ),
-                )
-            } else {
-                (
-                    residue_bin_weights(&rendered_s, &maskings[f][mag], 0, end)?,
-                    residue_bin_weights(&rendered_s, &maskings[f][ang], 0, end)?,
-                )
-            };
             // Bits-like measure: `log2(1 + w·t²)` per bin — the rate a
             // bin needs to bring its weighted error under the mask
             // grows with the log of its audible energy, and a sum of
@@ -2387,7 +2526,10 @@ fn encode_pcm_to_packets_geometry(
                     crate::psy::residue_bin_weights_soft(&rendered_s, &maskings[f][ang], end, 1.0),
                 )
             } else {
-                (bw_mag.clone(), bw_ang.clone())
+                (
+                    residue_bin_weights(&rendered_s, &maskings[f][mag], 0, end)?,
+                    residue_bin_weights(&rendered_s, &maskings[f][ang], 0, end)?,
+                )
             };
             let mut uncoupled = 0.0f64;
             let mut coupled = 0.0f64;
@@ -2402,6 +2544,20 @@ fn encode_pcm_to_packets_geometry(
                 let w = ew_mag[k].max(ew_ang[k]);
                 coupled += bits(w, m) + bits(w * f64::from(scale), a);
             }
+            // Both coupled vectors are planned against the shared
+            // floor's squared-error weights, each bin under the more
+            // demanding channel's relief.
+            let mut bw_mag =
+                squared_error_weights(&rendered_s[..end], sizes[f], &maskings[f][mag], &relief);
+            for (w, other) in bw_mag.iter_mut().zip(squared_error_weights(
+                &rendered_s[..end],
+                sizes[f],
+                &maskings[f][ang],
+                &relief,
+            )) {
+                *w = w.max(other);
+            }
+            let bw_ang = bw_mag.clone();
             cand_row.push(PairCandidate {
                 coupled_cost: coupled,
                 uncoupled_cost: uncoupled,
@@ -2720,7 +2876,7 @@ fn encode_pcm_to_packets_geometry(
     // on the *joint* grid-cell occupancy. Lookup type 1 is the widely
     // interoperable lookup form; a type-2 (per-entry-free) table is
     // spec-legal but rejected by common black-box decoders.
-    let (coarse, fine, half_geometry, rungs) = if joint_geometry {
+    let (coarse, fine, half_geometry, rungs, deep) = if joint_geometry {
         let d = config.vq_dims as usize;
         // Design corpus: every coded partition's chunks (bins past
         // `residue_end` are never coded and must not shape the books).
@@ -2771,7 +2927,12 @@ fn encode_pcm_to_packets_geometry(
         // the entry ceiling, which is why the whole geometry hands
         // over to the scalar ladders past the cap (see
         // `joint_geometry` above).
-        type DesignedPair = (VorbisCodebook, VorbisCodebook, Vec<VorbisCodebook>);
+        type DesignedPair = (
+            VorbisCodebook,
+            VorbisCodebook,
+            Vec<VorbisCodebook>,
+            Option<VorbisCodebook>,
+        );
         let design_pair = |corpus: Vec<f32>, span: f32| -> Result<DesignedPair, OggFileError> {
             let corpus = subsample_corpus(corpus, d, VQ_DESIGN_MAX_VECTORS);
             let corpus = if corpus.is_empty() {
@@ -2821,6 +2982,35 @@ fn encode_pcm_to_packets_geometry(
                 true,
             )?
             .codebook;
+            // The deep cascade's third stage: the fine geometry over
+            // two fine steps, designed from the fine stage's leftover.
+            let mut deep = None;
+            if config.residue_bands {
+                let mut leftovers2: Vec<f32> = Vec::with_capacity(leftovers.len());
+                for chunk in leftovers.chunks_exact(d) {
+                    let q = crate::vq::quantize_vector(&fine, chunk).expect(
+                        "a freshly designed fine book has >= 1 used entry and matching dims",
+                    );
+                    leftovers2.extend(chunk.iter().zip(&q.vector).map(|(&t, &v)| t - v));
+                }
+                let step = crate::book_design::pack_nearest(2.0 * fine_step / lv as f32);
+                let ladder = crate::book_design::uniform_value_ladder(
+                    -(lv as f32 / 2.0) * step,
+                    step,
+                    lv,
+                    8,
+                )?;
+                deep = Some(
+                    crate::book_design::design_lattice_vq_codebook(
+                        &leftovers2,
+                        config.vq_dims,
+                        &ladder,
+                        VQ_DESIGN_MAX_CODEWORD_LEN,
+                        true,
+                    )?
+                    .codebook,
+                );
+            }
             // The refinement rungs: second-stage lattices over the same
             // coarse leftover at the rung steps ([`REFINEMENT_RUNGS`]).
             let mut rungs = Vec::with_capacity(REFINEMENT_RUNGS.len());
@@ -2845,9 +3035,9 @@ fn encode_pcm_to_packets_geometry(
                     );
                 }
             }
-            Ok((coarse, fine, rungs))
+            Ok((coarse, fine, rungs, deep))
         };
-        let (coarse, fine, rungs) = design_pair(raw, max_abs)?;
+        let (coarse, fine, rungs, deep) = design_pair(raw, max_abs)?;
         // The half-span tier's geometry (designed below, once the band
         // designer exists): the coarse step and level count.
         let half_geometry = config.residue_bands.then(|| {
@@ -2856,7 +3046,7 @@ fn encode_pcm_to_packets_geometry(
                 lv,
             )
         });
-        (coarse, fine, half_geometry, rungs)
+        (coarse, fine, half_geometry, rungs, deep)
     } else {
         // The coarse span is fixed (it must reach the loudest residue
         // target); the fine step follows the quality knob — the top
@@ -2873,6 +3063,7 @@ fn encode_pcm_to_packets_geometry(
             ),
             None,
             Vec::new(),
+            None,
         )
     };
     // ---- the joint band books (noise + optional mid tier) ----
@@ -2992,6 +3183,9 @@ fn encode_pcm_to_packets_geometry(
     // The coarse cascade's refinement rungs (see [`REFINEMENT_RUNGS`]).
     for book in rungs {
         band_candidates.push((book, BandShape::AfterCoarse));
+    }
+    if let Some(book) = deep {
+        band_candidates.push((book, BandShape::AfterFine));
     }
     // The half-span tier: the coarse geometry (same dimensionality and
     // level count) over half the span, so a partition whose peak fits
@@ -3145,14 +3339,78 @@ fn encode_pcm_to_packets_geometry(
     // setup header packet plus the classword and residue-value
     // codewords (floor emissions are identical across sets).
     let trained: Vec<VorbisCodebook> = setup.codebooks[2..].to_vec();
-    // The low-bitrate mode plans with rate-distortion VQ entry
-    // selection (measured: 3–10 % fewer audio bytes at equal SNR on
-    // speech, music and tonal material at 10–35 kbps).
-    let plan_classes = if low_rate {
-        crate::residue_encode::plan_vector_classifications_rd_bin_weighted_entry_rd
-    } else {
-        plan_vector_classifications_rd_bin_weighted
-    };
+    // Every VQ read is selected rate-distortion (weighted error plus
+    // `lambda` × codeword length over the nearest entry's shrunk
+    // neighbours): measured 3–10 % fewer audio bytes at equal SNR at
+    // 10–35 kbps and 2–3 % at 120–210 kbps.
+    let plan_classes = crate::residue_encode::plan_vector_classifications_rd_bin_weighted_entry_rd;
+    // Every candidate band set shares the trained books, so a
+    // partition's cascade under a given class — its weighted error and
+    // value-codeword bits — is the same whichever other classes the
+    // set carries. Each `(partition, class)` pair of the **full**
+    // ladder is therefore scored once here; an evaluation then only
+    // re-selects per partition under its own class subset and
+    // classword prices, and plans the entries of the selected classes
+    // (remembered per partition across evaluations, since most
+    // partitions keep their class from one candidate set to the next).
+    let full_bands: Vec<(VorbisCodebook, BandShape)> = band_candidates
+        .iter()
+        .enumerate()
+        .map(|(i, cand)| (trained[3 + i].clone(), cand.1))
+        .collect();
+    let full_setup = build(&trained[0], &trained[1], &trained[2], &full_bands);
+    let full_rows: Vec<[Option<&VorbisCodebook>; 8]> = full_setup.residues[0]
+        .books
+        .iter()
+        .map(|row| {
+            let mut resolved: [Option<&VorbisCodebook>; 8] = Default::default();
+            for (pass, slot) in row.iter().enumerate() {
+                if let Some(book) = slot {
+                    resolved[pass] = Some(&full_setup.codebooks[*book as usize]);
+                }
+            }
+            resolved
+        })
+        .collect();
+    let entry_lambda = tuning.lambda;
+    let mut walker = crate::residue_encode::ClassWalker::new(&full_rows);
+    let full_classes = walker.classes();
+    let class_stages: Vec<usize> = (0..full_classes)
+        .map(|k| walker.populated_stages(k))
+        .collect();
+    // class_scores[f][c][p · full_classes + k] = (weighted error, bits).
+    let mut class_scores: Vec<Vec<Vec<(f64, u64)>>> = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let (end, ps) = (frame_res_end(f), frame_ps(f));
+        let mut row = Vec::with_capacity(ch);
+        for c in 0..ch {
+            let mut scores = Vec::with_capacity(end / ps * full_classes);
+            for p in 0..end / ps {
+                let scalars = &targets[f][c][p * ps..(p + 1) * ps];
+                let bw = &bin_weights[f][c][p * ps..(p + 1) * ps];
+                walker.begin_partition(Some(bw))?;
+                for k in 0..full_classes {
+                    let (error_sq, bits, _) =
+                        walker.evaluate(k, scalars, 1, ps as u32, Some(bw), entry_lambda)?;
+                    scores.push((error_sq, bits));
+                }
+            }
+            row.push(scores);
+        }
+        class_scores.push(row);
+    }
+    let walker = std::cell::RefCell::new(walker);
+    // Per partition: the full-ladder class planned last and its entries.
+    type PlannedClass = Option<(usize, [Option<Vec<u32>>; 8])>;
+    let planned_cache: std::cell::RefCell<Vec<Vec<Vec<PlannedClass>>>> = std::cell::RefCell::new(
+        (0..frames)
+            .map(|f| {
+                (0..ch)
+                    .map(|_| vec![None; frame_res_end(f) / frame_ps(f)])
+                    .collect()
+            })
+            .collect(),
+    );
     type Evaluated = (f64, VorbisSetupHeader, Vec<Vec<ResidueVectorPlan>>);
     // A candidate set is a list of indices into the *trained* band
     // books (`trained[3..]`), so every evaluation prices the exact
@@ -3185,48 +3443,51 @@ fn encode_pcm_to_packets_geometry(
                 resolved
             })
             .collect();
-        // Plans one full pass and also accumulates the plans' **weighted
-        // distortion** `Σ w[p]·error²[p]` — the same noise-to-mask
-        // objective every chooser above optimises — so the adoption
-        // loop below can compare candidate band sets on the whole
-        // Lagrangian, not on bits alone (a band class that buys real
-        // fidelity must never be dropped for a byte win).
-        type Planned = (Vec<Vec<ResidueVectorPlan>>, f64);
-        let plan_all = |bias: Option<&[f64]>| -> Result<Planned, OggFileError> {
-            let mut frame_plans: Vec<Vec<ResidueVectorPlan>> = Vec::with_capacity(frames);
+        // The set's classes as full-ladder class indices, in ladder
+        // order (the four base classes, then the kept bands).
+        let global: Vec<usize> = (0..4).chain(band_idx.iter().map(|&i| 4 + i)).collect();
+        // One selection pass: per partition the class minimising
+        // `error + λ·(value bits + classword price)` — ties to fewer
+        // populated stages, then the lower class — with the plans'
+        // **weighted distortion** `Σ w·error²` accumulated alongside
+        // (the same noise-to-mask objective every chooser above
+        // optimises, so the adoption loop below compares candidate
+        // band sets on the whole Lagrangian, not on bits alone: a band
+        // class that buys real fidelity must never be dropped for a
+        // byte win).
+        type Selected = (Vec<Vec<Vec<u32>>>, f64);
+        let select = |bias: Option<&[f64]>| -> Selected {
+            let mut classes: Vec<Vec<Vec<u32>>> = Vec::with_capacity(frames);
             let mut weighted_error = 0.0f64;
-            for f in 0..frames {
-                let end = frame_res_end(f);
-                let mut plans = Vec::with_capacity(ch);
-                for c in 0..ch {
-                    // The per-bin masking-weighted chooser: every VQ
-                    // read is selected under its own elements'
-                    // audibility weights and the Lagrangian charges the
-                    // weighted error directly.
-                    let choices = plan_classes(
-                        &targets[f][c][..end],
-                        &value_rows,
-                        1,
-                        frame_ps(f) as u32,
-                        tuning.lambda,
-                        &bin_weights[f][c],
-                        bias,
-                    )?;
-                    let mut classifications = Vec::with_capacity(choices.len());
-                    let mut partition_entries = Vec::with_capacity(choices.len());
-                    for choice in choices {
-                        weighted_error += choice.error_sq;
-                        classifications.push(choice.classification);
-                        partition_entries.push(choice.entries);
+            for score_row in &class_scores {
+                let mut row = Vec::with_capacity(ch);
+                for scores in score_row {
+                    let mut picked = Vec::with_capacity(scores.len() / full_classes);
+                    for part in scores.chunks_exact(full_classes) {
+                        let mut best = 0usize;
+                        let mut best_cost = f64::INFINITY;
+                        let mut best_stages = usize::MAX;
+                        for (local, &k) in global.iter().enumerate() {
+                            let (error_sq, bits) = part[k];
+                            let cost = error_sq
+                                + tuning.lambda * (bits as f64 + bias.map_or(0.0, |b| b[local]));
+                            if local == 0
+                                || cost < best_cost
+                                || (cost == best_cost && class_stages[k] < best_stages)
+                            {
+                                best = local;
+                                best_cost = cost;
+                                best_stages = class_stages[k];
+                            }
+                        }
+                        weighted_error += part[global[best]].0;
+                        picked.push(best as u32);
                     }
-                    plans.push(ResidueVectorPlan {
-                        classifications,
-                        partition_entries,
-                    });
+                    row.push(picked);
                 }
-                frame_plans.push(plans);
+                classes.push(row);
             }
-            Ok((frame_plans, weighted_error))
+            (classes, weighted_error)
         };
         // Classword-aware planning: pass 1 prices value bits alone;
         // each refinement pass then prices every class's **marginal
@@ -3234,25 +3495,21 @@ fn encode_pcm_to_packets_geometry(
         // (`-log2 p(c)` — the per-partition share of an
         // entropy-optimal classword under an independence model,
         // which the dense occupancy retrain below approaches) and
-        // re-plans under the biased chooser. Without this, a class
+        // re-selects under the biased chooser. Without this, a class
         // adopted for a marginal value-bit win can inflate the
         // classword entropy by more than it saves — the mispricing
         // that made a naive richer class ladder spend *more* audio
-        // bytes at identical fidelity. Alternating plan ↔ re-price
+        // bytes at identical fidelity. Alternating select ↔ re-price
         // converges like entropy-constrained quantiser design; the
-        // loop stops early at a plan fixed point.
-        let (mut frame_plans, mut weighted_error) = plan_all(None)?;
+        // loop stops early at a fixed point.
+        let (mut selected, mut weighted_error) = select(None);
         let mut last_bias: Option<Vec<f64>> = None;
         for _ in 0..CLASSWORD_PRICE_PASSES {
             let mut hist = vec![0u64; classifications as usize];
             let mut total = 0u64;
-            for plans in &frame_plans {
-                for plan in plans {
-                    for &c in &plan.classifications {
-                        hist[c as usize] += 1;
-                        total += 1;
-                    }
-                }
+            for &c in selected.iter().flatten().flatten() {
+                hist[c as usize] += 1;
+                total += 1;
             }
             if total == 0 {
                 break;
@@ -3269,13 +3526,46 @@ fn encode_pcm_to_packets_geometry(
                     (-p.log2()).clamp(0.0, f64::from(CLASSWORD_PRICE_CAP_BITS))
                 })
                 .collect();
-            let (replanned, replanned_error) = plan_all(Some(&bias))?;
+            let (reselected, reselected_error) = select(Some(&bias));
             last_bias = Some(bias);
-            if replanned == frame_plans {
+            if reselected == selected {
                 break;
             }
-            frame_plans = replanned;
-            weighted_error = replanned_error;
+            selected = reselected;
+            weighted_error = reselected_error;
+        }
+        // The selected classes' entries: every VQ read chosen under
+        // its own elements' audibility weights (the per-bin
+        // masking-weighted cascade).
+        let mut frame_plans: Vec<Vec<ResidueVectorPlan>> = Vec::with_capacity(frames);
+        {
+            let mut walker = walker.borrow_mut();
+            let mut cache = planned_cache.borrow_mut();
+            for (f, selected_row) in selected.iter().enumerate() {
+                let ps = frame_ps(f);
+                let mut plans = Vec::with_capacity(ch);
+                for (c, picked) in selected_row.iter().enumerate() {
+                    let mut partition_entries = Vec::with_capacity(picked.len());
+                    for (p, &local) in picked.iter().enumerate() {
+                        let k = global[local as usize];
+                        let slot = &mut cache[f][c][p];
+                        if slot.as_ref().is_none_or(|(have, _)| *have != k) {
+                            let scalars = &targets[f][c][p * ps..(p + 1) * ps];
+                            let bw = &bin_weights[f][c][p * ps..(p + 1) * ps];
+                            walker.begin_partition(Some(bw))?;
+                            walker.evaluate(k, scalars, 1, ps as u32, Some(bw), entry_lambda)?;
+                            *slot = Some((k, walker.take_entries(k)));
+                        }
+                        partition_entries
+                            .push(slot.as_ref().expect("planned just above").1.clone());
+                    }
+                    plans.push(ResidueVectorPlan {
+                        classifications: picked.clone(),
+                        partition_entries,
+                    });
+                }
+                frame_plans.push(plans);
+            }
         }
 
         // ---- the coupled-pair `M = 0, A ≠ 0` repair ----
@@ -3479,11 +3769,11 @@ fn encode_pcm_to_packets_geometry(
         // band book must buy its own table.
         let setup_packet = write_setup_header(&setup, config.channels)?;
         let mut bits = 8 * setup_packet.len() as u64;
-        for book in 1..setup.codebooks.len() {
+        for (book, codebook) in setup.codebooks.iter().enumerate().skip(1) {
             if let Some(freqs) = tallies.counts(book) {
                 bits += freqs
                     .iter()
-                    .zip(&setup.codebooks[book].codeword_lengths)
+                    .zip(&codebook.codeword_lengths)
                     .map(|(&f, &l)| f * u64::from(l))
                     .sum::<u64>();
             }
@@ -3534,6 +3824,7 @@ fn encode_pcm_to_packets_geometry(
 
     // ---- §4.3 audio packets + §A.2 encapsulation ----
     let mut audio_packets: Vec<(Vec<u8>, u64)> = Vec::with_capacity(frames);
+    let packet_trees = crate::encoder::TreeCache::new(setup.codebooks.len());
     for (f, plans) in frame_plans.into_iter().enumerate() {
         let e = entry_of(f);
         let mut floors = Vec::with_capacity(ch);
@@ -3545,7 +3836,7 @@ fn encode_pcm_to_packets_geometry(
             }));
         }
         let submap_plans = [plans];
-        let packet = write_audio_packet(
+        let packet = crate::encoder::write_audio_packet_cached(
             &headers[f],
             &setup,
             n0,
@@ -3553,6 +3844,7 @@ fn encode_pcm_to_packets_geometry(
             config.channels,
             &floors,
             &submap_plans,
+            &packet_trees,
         )?;
         // §4.3.8: packet f finishes (n_{f-1} + n_f) / 4 samples — the
         // schedule's granule walk; the final packet's granule is the

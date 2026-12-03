@@ -8,6 +8,49 @@ All notable changes to `oxideav-vorbis` are recorded here.
 
 - `with_<field>` builder setters for every field of
   `StreamEncoderConfig`.
+- `examples/quality_battery.rs`: the encoder measurement harness — a
+  deterministic signal battery (struck notes, plucked strings,
+  castanet-like clicks, speech-like, sustained chord, mix), encode /
+  decode entry points with timing, and SNR / short-segment SNR /
+  Bark-band noise-to-mask measures computed independently of the
+  encoder's own model.
+
+### Changed
+
+- Encoder: the residue rate-distortion planning prices the squared
+  error left in the decoded signal (`floor² · n/4` per bin, with a
+  masked-noise relief on noise-like bands) instead of
+  `(floor/threshold)²` audibility weights; a three-stage deep cascade
+  class joins the candidate ladder; every VQ read is selected
+  rate-distortion at every quality. At the black-box reference
+  encoder's operating points the equal-rate SNR on struck notes moved
+  from −7.0…−1.8 dB to +1.8…+7.2 dB, on plucked strings from
+  −2.6…−7.3 dB to −0.6…+5.0 dB, on castanet-like clicks from
+  −7.5…−1.1 dB to +1.0…+6.0 dB (README table). Streams at a given
+  `quality` differ in size and fidelity from the previous release's.
+- `StreamEncoderConfig::target_bitrate`: a budget the knob's
+  structural steps would leave more than 3 % underspent is filled by
+  bisecting the residue `lambda` alone (128 kbps on struck notes:
+  102.5 → 127.9 kbps delivered), and a budget under the `q = 0`
+  stream's rate is now approached from below instead of returning
+  the `q = 0` stream.
+
+### Performance
+
+- Encoder (output byte-identical): the residue planner prepares each
+  value book once per vector instead of re-deriving its geometry on
+  every VQ read, walks sparse lattice rows on demand instead of
+  sorting them, shares a partition's first cascade stage between the
+  classes that start with the same book, scores every
+  `(partition, class)` pair once for the whole band-adoption loop
+  instead of re-planning per candidate set, and the packet writer
+  builds each codebook's Huffman tree once per stream with a codeword
+  table in place of a per-symbol tree walk. 6 s stereo, user CPU:
+  28.9 s → 3.35 s at `q = 0.5` on struck notes (with the changes
+  above), 17.1 s → 1.50 s at `q = 0.1`.
+- Decoder (PCM bit-identical): the first eight bits of every Huffman
+  codeword resolve through a per-tree prefix table; a 2-minute stereo
+  stream decodes in 0.306 s against 0.339 s (392× realtime).
 
 ### Changed
 
